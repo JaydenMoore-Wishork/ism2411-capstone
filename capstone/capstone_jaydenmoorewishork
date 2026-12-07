@@ -1,0 +1,204 @@
+"""
+ISM2411 Capstone — IT Help Desk Tickets Analysis
+Author: Jayden Moore-Wishork
+Date:   12/6/26
+
+Business Questions:
+  1. Which ticket types take longest to resolve, and which miss their deadline the most?
+  2. Which support channel has the happiest clients?
+  3. Which day of the week is busiest, and did anything unusual happen in the fall?
+Note for the questions the second and third graph would not appear for me without exiting out from the first graph hope fully it works better for you. 
+  
+AI Disclosure: I used AI to help draft the code for this assignment. I also used AI to help trouble shoot a few issues I came across when i was getting everything to work. 
+"""
+
+import os
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+os.makedirs("charts", exist_ok=True)
+
+# ── 1. LOAD ───────────────────────────────────────────────────
+DATA_FILE = "capstone_it_helpdesk.csv"
+df = pd.read_csv(DATA_FILE)
+print("Raw shape:", df.shape)
+print(df.head())
+df.info()
+print(df.isnull().sum())
+
+# ── 2. CLEAN ──────────────────────────────────────────────────
+# Document every decision with a comment explaining WHY.
+
+# Standardize column names (spaces and capitals make code harder to type)
+df.columns = df.columns.str.lower().str.replace(" ", "_")
+
+# Remove exact duplicate rows
+# Reason: a ticket entered twice would be counted and billed twice.
+# (The 40 duplicate Ticket IDs are all exact duplicate rows.)
+before = len(df)
+df = df.drop_duplicates()
+print("Duplicate rows removed:", before - len(df))
+
+# Parse opened_date. The file mixes formats, so try each one in turn.
+# Reason: pd.to_datetime on the raw column fails on formats like "April 4 2025"
+# and "03/14/2025". Slash dates are read as month/day/year.
+raw_dates = df["opened_date"]
+parsed = pd.to_datetime(raw_dates, format="%Y-%m-%d", errors="coerce")
+for fmt in ["%m/%d/%Y", "%B %d %Y"]:
+    parsed = parsed.fillna(pd.to_datetime(raw_dates, format=fmt, errors="coerce"))
+df["opened_date"] = parsed
+# Junk like "TBD", "pending", "unknown", "2025-13-01" and "00/00/0000" stays NaT.
+# Reason: I keep these tickets for questions that don't use time, and drop
+# them only inside time-based analyses.
+print("Tickets with no usable date:", df["opened_date"].isna().sum())
+
+# Fix billed_amount: money stored as text such as "$1,299.00" or "-$45.00"
+# Reason: text cannot be summed or averaged.
+df["billed_amount"] = (
+    df["billed_amount"]
+    .str.replace("$", "", regex=False)
+    .str.replace(",", "", regex=False)
+    .astype(float)
+)
+
+# Keep negative billed amounts, and flag them in a new column.
+# Reason: the data shows negatives only on High and Critical tickets.
+# ASSUMPTION to confirm against your dataset card: these are credits or
+# refunds, so they show what slow service costs the company.
+df["is_credit"] = df["billed_amount"] < 0
+
+# Fix category typos: case and spaces first, then the misspellings
+# that value_counts() shows ("Netwrok", "Hard Ware").
+df["category"] = df["category"].str.strip().str.title()
+df["category"] = df["category"].replace(
+    {"Netwrok": "Network", "Hard Ware": "Hardware"}
+)
+print(df["category"].value_counts())
+
+# Blank channel: label it "Unknown" instead of dropping the ticket
+# Reason: the ticket still has a valid category, amount and resolution time.
+df["channel"] = df["channel"].fillna("Unknown")
+
+# resolution_hours of 9999 is a placeholder someone typed, not a real time.
+# Reason: it would badly skew averages. Set it to missing (NaN).
+df.loc[df["resolution_hours"] == 9999, "resolution_hours"] = pd.NA
+df["resolution_hours"] = df["resolution_hours"].astype(float)
+
+# Missing satisfaction is left blank (not filled).
+# Reason: about 14% of customers skipped the survey, and inventing a score would
+# make satisfaction look better or worse than it is. Satisfaction analyses
+# use only the tickets that have a score.
+
+print("Clean shape:", df.shape)
+
+# ── 3. DERIVED COLUMNS ────────────────────────────────────────
+df["month"] = df["opened_date"].dt.month
+df["quarter"] = df["opened_date"].dt.quarter
+
+# ── 4. DESCRIPTIVE SUMMARY ───────────────────────────────────
+print("\nDescriptive stats (clean):")
+print(df.describe())
+print("\nTickets by category:")
+print(df["category"].value_counts())
+print("\nAverage resolution hours by priority:")
+print(df.groupby("priority")["resolution_hours"].mean().round(1))
+print("\nShare of tickets that are credits, by priority:")
+print(df.groupby("priority")["is_credit"].mean().round(3))
+
+# ── 5. BUSINESS QUESTION 1 ────────────────────────────────────
+# Which ticket types take longest to resolve, and which miss their deadline most?
+# Unfortunately I didnt have a deadline column so a just assumed that the ones who were negative or credited were past their deadline.
+
+q1 = df.groupby("category").agg(
+    avg_hours=("resolution_hours", "mean"),
+    credit_rate=("is_credit", "mean"),
+).reset_index().sort_values("avg_hours", ascending=False)
+q1["credit_rate"] = q1["credit_rate"] * 100
+print(q1.round(1))
+
+fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+axes[0].barh(q1["category"], q1["avg_hours"], color="steelblue")
+axes[0].invert_yaxis()
+axes[0].set_title("Average Resolution Time by Ticket Category")
+axes[0].set_xlabel("Average resolution time (hours)")
+axes[0].set_ylabel("Ticket category")
+
+q1b = q1.sort_values("credit_rate", ascending=False)
+axes[1].barh(q1b["category"], q1b["credit_rate"], color="firebrick")
+axes[1].invert_yaxis()
+axes[1].set_title("Share of Tickets Credited (Missed-Deadline Proxy)")
+axes[1].set_xlabel("Tickets with a credit (%)")
+axes[1].set_ylabel("Ticket category")
+plt.tight_layout()
+plt.savefig("charts/q1_resolution_and_credits.png", dpi=150, bbox_inches="tight")
+plt.show()
+
+slowest = q1.iloc[0]
+worst_credit = q1b.iloc[0]
+print(f"Finding: {slowest['category']} tickets take longest, averaging "
+      f"{slowest['avg_hours']:.1f} hours, and {worst_credit['category']} tickets "
+      f"are credited most often ({worst_credit['credit_rate']:.1f}% of tickets).")
+
+# ── 6. BUSINESS QUESTION 2 ────────────────────────────────────
+# Which support channel has the happiest clients?
+# Tickets with no satisfaction score are left out of this average.
+q2 = df.dropna(subset=["satisfaction"]).groupby("channel").agg(
+    avg_satisfaction=("satisfaction", "mean"),
+    responses=("satisfaction", "count"),
+).reset_index().sort_values("avg_satisfaction", ascending=False)
+print(q2.round(2))
+
+plt.figure(figsize=(8, 5))
+plt.bar(q2["channel"], q2["avg_satisfaction"], color="seagreen")
+plt.ylim(1, 5)
+plt.title("Average Client Satisfaction by Support Channel")
+plt.xlabel("Support channel")
+plt.ylabel("Average satisfaction score (1 = low, 5 = high)")
+plt.tight_layout()
+plt.savefig("charts/q2_satisfaction_by_channel.png", dpi=150, bbox_inches="tight")
+plt.show()
+
+top_ch = q2.iloc[0]
+low_ch = q2.iloc[-1]
+print(f"Finding: {top_ch['channel']} has the happiest clients "
+      f"({top_ch['avg_satisfaction']:.2f} out of 5), vs. {low_ch['avg_satisfaction']:.2f} "
+      f"for {low_ch['channel']}.")
+
+# ── 7. BUSINESS QUESTION 3 ────────────────────────────────────
+# Which day of the week is busiest, and did anything unusual happen in the fall?
+# Tickets with no usable date are left out of this question.
+dated = df.dropna(subset=["opened_date"]).copy()
+dated["weekday"] = dated["opened_date"].dt.day_name()
+order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+by_day = dated["weekday"].value_counts().reindex(order)
+print(by_day)
+
+weekly = dated.groupby(dated["opened_date"].dt.to_period("W").dt.start_time).size()
+print(weekly.describe())
+
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+axes[0].bar(by_day.index, by_day.values, color="slateblue")
+axes[0].set_title("Tickets Opened by Day of the Week")
+axes[0].set_xlabel("Day of the week")
+axes[0].set_ylabel("Number of tickets")
+axes[0].tick_params(axis="x", rotation=45)
+
+axes[1].plot(weekly.index, weekly.values, color="darkorange", marker="o", markersize=3)
+axes[1].set_title("Tickets Opened per Week, 2025")
+axes[1].set_xlabel("Week starting")
+axes[1].set_ylabel("Number of tickets")
+axes[1].tick_params(axis="x", rotation=45)
+plt.tight_layout()
+plt.savefig("charts/q3_weekday_and_weekly_volume.png", dpi=150, bbox_inches="tight")
+plt.show()
+
+busiest = by_day.idxmax()
+peak_week = weekly.idxmax()
+print(f"Finding: {busiest} is the busiest day ({by_day.max()} tickets). "
+      f"The week of {peak_week:%b %d} had {weekly.max()} tickets, "
+      f"{weekly.max() / weekly.median():.1f}x the median week ({weekly.median():.0f}).")
+
+# ── 8. SAVE CLEAN DATA ────────────────────────────────────────
+df.to_csv("clean_data.csv", index=False)
+print("\nCapstone complete. Clean data saved to clean_data.csv")
